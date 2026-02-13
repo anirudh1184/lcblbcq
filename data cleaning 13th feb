@@ -1,0 +1,134 @@
+import pandas as pd
+import numpy as np
+import Levenshtein
+import os
+import time
+from tqdm import tqdm  # Progress bar for long loops
+
+# ================= CONFIGURATION =================
+RAW_INPUT_FILE = "10k_human_immunology_vj_aa_large.csv"  # Your raw 10x file
+FINAL_OUTPUT_FILE = "FINAL_TRAIN_READY.csv"            # The final result
+IDENTITY_THRESHOLD = 0.90  # 90% Similarity Cutoff
+# =================================================
+
+def is_valid_sequence(seq):
+    """Checks for length (80-150), stop codons (*), and errors (X)."""
+    if not isinstance(seq, str): return False
+    if len(seq) < 80 or len(seq) > 150: return False
+    if '*' in seq or 'X' in seq: return False
+    return True
+
+print(f"🚀 STARTING 'UNLEASHED' PIPELINE...")
+print(f"   Target: Process {RAW_INPUT_FILE} with NO Turbo limits.")
+
+start_total = time.time()
+
+# --- STEP 1: LOAD & CLEAN ---
+print("\n[1/4] Loading and Cleaning Data...")
+valid_rows = []
+seen_sequences = set()
+
+# Read the file
+if not os.path.exists(RAW_INPUT_FILE):
+    print(f"❌ ERROR: File {RAW_INPUT_FILE} not found. Please upload it.")
+    exit()
+
+# We read in chunks to handle memory safely
+chunk_iter = pd.read_csv(RAW_INPUT_FILE, chunksize=50000)
+total_scanned = 0
+
+for chunk in chunk_iter:
+    # Ensure columns exist
+    if 'vj_aa_nl1' not in chunk.columns or 'vj_aa_nl2' not in chunk.columns: continue
+    
+    # Drop NaNs immediately
+    chunk = chunk[['vj_aa_nl1', 'vj_aa_nl2']].dropna()
+    
+    for idx, row in chunk.iterrows():
+        vh, vl = row['vj_aa_nl1'], row['vj_aa_nl2']
+        
+        # Biologically Valid?
+        if is_valid_sequence(vh) and is_valid_sequence(vl):
+            # Exact Duplicate?
+            pair_sig = (vh, vl)
+            if pair_sig not in seen_sequences:
+                seen_sequences.add(pair_sig)
+                valid_rows.append({'VH': vh, 'VL': vl})
+                
+    total_scanned += len(chunk)
+    print(f"\r   Scanned {total_scanned:,} rows... Found {len(valid_rows):,} unique valid pairs.", end="")
+
+print(f"\n   ✅ Loaded {len(valid_rows):,} unique biological pairs.")
+df = pd.DataFrame(valid_rows)
+
+# --- STEP 2: FULL CLUSTERING (THE HEAVY LIFT) ---
+print("\n[2/4] Running Full CD-HIT Clustering (90% Threshold)...")
+print("   NOTE: This is the slow part. Watch the progress bar.")
+
+# Prepare for clustering
+df['signature'] = df['VH'] + df['VL']
+df['len'] = df['signature'].apply(len)
+df = df.sort_values('len', ascending=False).reset_index(drop=True)
+
+# Group by length to speed up Levenshtein
+grouped = df.groupby('len')
+keep_indices = []
+
+# Iterate through every length group with a progress bar
+for length, group in tqdm(grouped, desc="Processing Length Groups"):
+    
+    # Get all sequences in this group
+    indices = group.index.tolist()
+    sequences = group['signature'].tolist()
+    
+    # --- GREEDY CLUSTERING LOOP ---
+    while sequences:
+        # 1. Pick the Longest remaining (The "King")
+        center_seq = sequences.pop(0)
+        center_idx = indices.pop(0)
+        keep_indices.append(center_idx) # Keep the King
+        
+        # 2. Kill the Clones
+        # We rebuild the list with ONLY sequences that are <90% similar
+        non_redundant_seqs = []
+        non_redundant_idxs = []
+        
+        for seq, idx in zip(sequences, indices):
+            ratio = Levenshtein.ratio(center_seq, seq)
+            
+            # IF similarity < 0.90, KEEP IT. 
+            # IF similarity >= 0.90, DISCARD IT (It's a clone).
+            if ratio < IDENTITY_THRESHOLD:
+                non_redundant_seqs.append(seq)
+                non_redundant_idxs.append(idx)
+        
+        # Update lists for next round
+        sequences = non_redundant_seqs
+        indices = non_redundant_idxs
+
+print(f"\n   ✅ Clustering Complete! Dataset reduced to {len(keep_indices):,} rows.")
+
+# Extract the survivors
+df_pos = df.loc[keep_indices].copy().drop(columns=['signature', 'len'])
+df_pos['label'] = 1 # Mark as Real
+
+# --- STEP 3: GENERATE NEGATIVES ---
+print("\n[3/4] Generating Mismatched Negatives...")
+df_neg = df_pos.copy()
+# Shuffle Light Chains
+df_neg['VL'] = np.random.permutation(df_neg['VL'].values)
+df_neg['label'] = 0 # Mark as Fake
+
+# --- STEP 4: FINAL SAVE ---
+print("\n[4/4] Saving Final Dataset...")
+final_df = pd.concat([df_pos, df_neg], ignore_index=True)
+final_df = final_df.sample(frac=1, random_state=42).reset_index(drop=True)
+
+final_df.to_csv(FINAL_OUTPUT_FILE, index=False)
+
+print("="*50)
+print(f"🎉 DONE! The 'Unleashed' dataset is ready.")
+print(f"   File: {FINAL_OUTPUT_FILE}")
+print(f"   Total Rows: {len(final_df):,}")
+print(f"   Time Taken: {round((time.time() - start_total)/60, 2)} minutes")
+print("="*50)
